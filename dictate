@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-MODEL = 'large-v3-turbo'
+MODEL = 'large-v3'
 LANGUAGE = 'ko'
 RATE = 16000
 PID = Path('/tmp/dictate.pid')
@@ -28,7 +28,7 @@ NO_SPEECH = 0.6  # Whisper segments more likely silence than this are dropped
 # Whisper writes these from silence or noise; video subtitles taught it.
 HALLUCINATIONS = ('다음 영상에서 만나요', '시청해주셔서 감사합니다', '시청해 주셔서 감사합니다',
                   '구독과 좋아요', '자막 제공', '영상 편집')
-BARS = 36
+BARS = 40
 LEAD = int(0.3 * RATE)  # audio kept before speech starts
 PAUSE = int(0.7 * RATE)  # silence after speech that ends a phrase
 MAX_SEG = 20 * RATE  # typed even without a pause
@@ -39,12 +39,13 @@ MAX_WAIT = 120.0
 
 CSS = b"""
 window { background: transparent; }
-.bar { background: rgba(24, 24, 27, 0.95); border-radius: 36px; padding: 14px 16px 14px 26px; }
-.bar label { color: #f4f4f5; font-size: 19px; font-weight: 600; }
-.bar .time { color: #a1a1aa; font-weight: 400; }
-.bar button { background: none; border: none; box-shadow: none; color: #a1a1aa; font-size: 16px;
-              min-width: 36px; min-height: 36px; padding: 0; border-radius: 18px; }
-.bar button:hover { background: rgba(255, 255, 255, 0.12); color: #f2f2f2; }
+.card { background: rgba(24, 24, 27, 0.95); border-radius: 26px; padding: 18px 28px 14px; }
+.card .text { color: #e4e4e7; font-size: 17px; }
+.card .dim { color: #8b8b93; }
+.card .foot { color: #a1a1aa; font-size: 13px; }
+.card button { background: none; border: none; box-shadow: none; color: #a1a1aa; font-size: 14px;
+               min-width: 28px; min-height: 28px; padding: 0; border-radius: 14px; margin: 14px; }
+.card button:hover { background: rgba(255, 255, 255, 0.12); color: #f2f2f2; }
 """
 
 
@@ -198,21 +199,45 @@ def bar():
     win.set_skip_pager_hint(True)
     win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
 
-    box = Gtk.Box(spacing=16)
-    box.get_style_context().add_class('bar')
+    # A centered card: the wave on top, the words below it, the status at the bottom.
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    box.get_style_context().add_class('card')
     meter = Gtk.DrawingArea()
     meter.set_size_request(BARS * 7, 52)
-    label = Gtk.Label(label='듣는 중')
-    label.set_xalign(0)
-    label.set_size_request(420, -1)
+    meter.set_halign(Gtk.Align.CENTER)
+    label = Gtk.Label(label='말씀하세요…')
+    label.get_style_context().add_class('text')
+    label.get_style_context().add_class('dim')
+    label.set_justify(Gtk.Justification.CENTER)
+    label.set_line_wrap(True)
+    label.set_lines(2)
     label.set_ellipsize(Pango.EllipsizeMode.START)  # keep the newest words visible
-    clock = Gtk.Label(label='0:00')
-    clock.get_style_context().add_class('time')
-    close = Gtk.Button(label='✕')
-    for w in (meter, label, clock):
+    label.set_size_request(420, 50)  # room for two lines so the card does not jump
+    foot = Gtk.Box(spacing=8)
+    foot.set_halign(Gtk.Align.CENTER)
+    dot = Gtk.DrawingArea()
+    dot.set_size_request(9, 9)
+    dot.set_valign(Gtk.Align.CENTER)
+    clock = Gtk.Label(label='듣는 중 · 0:00')
+    clock.get_style_context().add_class('foot')
+    foot.pack_start(dot, False, False, 0)
+    foot.pack_start(clock, False, False, 0)
+    for w in (meter, label, foot):
         box.pack_start(w, False, False, 0)
-    box.pack_end(close, False, False, 0)
-    win.add(box)
+    close = Gtk.Button(label='✕')
+    close.set_halign(Gtk.Align.END)
+    close.set_valign(Gtk.Align.START)
+    overlay = Gtk.Overlay()
+    overlay.add(box)
+    overlay.add_overlay(close)
+    win.add(overlay)
+
+    def drawDot(w, cr):
+        cr.set_source_rgba(1.0, 0.36, 0.42, 0.65 + 0.35 * np.sin((time.time() - t0) * 5))
+        cr.arc(4.5, 4.5, 4.5, 0, 2 * np.pi)
+        cr.fill()
+
+    dot.connect('draw', drawDot)
 
     def drawMeter(w, cr):
         h = w.get_allocated_height()
@@ -245,7 +270,8 @@ def bar():
         state['level'] += k * (state['target'] - state['level'])
         if state['mode'] == 'rec':
             s = int(time.time() - t0)
-            clock.set_text(f'{s // 60}:{s % 60:02d}')
+            clock.set_text(f'듣는 중 · {s // 60}:{s % 60:02d}')
+            dot.queue_draw()
         meter.queue_draw()
         return True
 
@@ -263,6 +289,7 @@ def bar():
 
     def preview(text):
         if state['mode'] == 'rec' and text:
+            label.get_style_context().remove_class('dim')
             label.set_text(text)
         return False
 
@@ -275,8 +302,6 @@ def bar():
             text = ' ' + text
         seg['typed'] += text
         paste(text)
-        if state['mode'] == 'rec':
-            label.set_text('듣는 중')
         return False
 
     def correct(final):
@@ -294,6 +319,8 @@ def bar():
         if final[same:]:
             paste(final[same:])
         seg['typed'] = final
+        label.get_style_context().remove_class('dim')
+        label.set_text(final)
         return False
 
     # Grab plain Enter (with or without CapsLock/NumLock) while recording, so
@@ -345,9 +372,9 @@ def bar():
             return True
         state['mode'] = 'busy'
         rec.terminate()
-        clock.hide()
+        dot.hide()
         close.hide()
-        label.set_text('마무리하는 중…')
+        clock.set_text('다듬는 중…')
         with wave.open(str(LAST), 'wb') as w:
             w.setnchannels(1)
             w.setsampwidth(2)
@@ -366,7 +393,7 @@ def bar():
                 Gtk.main_quit()
             GLib.timeout_add(ENTER_DELAY_MS, sendEnter)
             return False
-        label.set_text('✓ 입력했습니다' if seg['typed'] else '들린 말이 없습니다')
+        clock.set_text('✓ 입력했습니다' if seg['typed'] else '들린 말이 없습니다')
         finish(700 if seg['typed'] else 1200)
         return False
 
@@ -381,6 +408,7 @@ def bar():
     finally:
         rec.terminate()
         PID.unlink(missing_ok=True)
+        os._exit(0)  # a model still loading on the GPU would abort at normal exit
 
 
 if __name__ == '__main__':

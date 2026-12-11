@@ -23,4 +23,4 @@ fi
 gsettings set $KEY.custom-keybinding:$P name 'Dictate'
 gsettings set $KEY.custom-keybinding:$P command "$HOME/.local/bin/dictate"
 gsettings set $KEY.custom-keybinding:$P binding '<Super>g'
-echo "Done. Press Super+G and speak. The first run downloads the Whisper model (about 1.6 GB)."
+echo "Done. Press Super+G and speak. The first run downloads the Whisper model (about 3 GB)."

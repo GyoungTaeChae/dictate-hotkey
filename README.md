@@ -7,7 +7,7 @@
 </div>
 
 Teams, 브라우저, 터미널 속 Claude Code처럼 마이크 버튼이 없는 앱에서도 말로 입력할 수 있습니다.
-음성 인식은 Whisper(`large-v3-turbo`)를 내 GPU에서 돌리므로 음성이 밖으로 나가지 않습니다.
+음성 인식은 Whisper(`large-v3`)를 내 GPU에서 돌리므로 음성이 밖으로 나가지 않습니다.
 
 ## 설치
 
@@ -17,7 +17,7 @@ cd dictate-hotkey
 ./install.sh
 ```
 
-Linux GNOME(X11)과 NVIDIA GPU가 필요합니다. 처음 쓸 때 Whisper 모델(약 1.6 GB)을 내려받습니다.
+Linux GNOME(X11)과 NVIDIA GPU가 필요합니다. 처음 쓸 때 Whisper 모델(약 3 GB)을 내려받습니다.
 
 ## 사용법
 
