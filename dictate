@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+# Super+G: the first press opens a small recording bar and records the mic.
+# Each phrase is transcribed with Whisper and pasted into the focused window
+# when the speaker pauses; the bar shows the phrase in progress. The second
+# press types what is left and closes the bar; Enter does the same and then
+# sends Enter to the window. The x on the bar cancels.
+import ctypes
+import fcntl
+import glob
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import wave
+from pathlib import Path
+
+import numpy as np
+
+MODEL = 'large-v3-turbo'
+LANGUAGE = 'ko'
+RATE = 16000
+PID = Path('/tmp/dictate.pid')
+LAST = Path('/tmp/dictate-last.wav')
+MAX_GAIN = 30.0
+NO_SPEECH = 0.6  # Whisper segments more likely silence than this are dropped
+# Whisper writes these from silence or noise; video subtitles taught it.
+HALLUCINATIONS = ('다음 영상에서 만나요', '시청해주셔서 감사합니다', '시청해 주셔서 감사합니다',
+                  '구독과 좋아요', '자막 제공', '영상 편집')
+BARS = 36
+LEAD = int(0.3 * RATE)  # audio kept before speech starts
+PAUSE = int(0.7 * RATE)  # silence after speech that ends a phrase
+MAX_SEG = 20 * RATE  # typed even without a pause
+PREVIEW_SEC = 0.25
+ENTER_DELAY_MS = 800  # Claude Code reads a quick Enter after a paste as part of the paste
+ENTER_KEYSYMS = (0xff0d, 0xff8d)  # Return, KP_Enter
+MAX_WAIT = 120.0
+
+CSS = b"""
+window { background: transparent; }
+.bar { background: rgba(24, 24, 27, 0.95); border-radius: 36px; padding: 14px 16px 14px 26px; }
+.bar label { color: #f4f4f5; font-size: 19px; font-weight: 600; }
+.bar .time { color: #a1a1aa; font-weight: 400; }
+.bar button { background: none; border: none; box-shadow: none; color: #a1a1aa; font-size: 16px;
+              min-width: 36px; min-height: 36px; padding: 0; border-radius: 18px; }
+.bar button:hover { background: rgba(255, 255, 255, 0.12); color: #f2f2f2; }
+"""
+
+
+def barPid():
+    try:
+        pid = int(PID.read_text())
+        os.kill(pid, 0)
+        return pid
+    except (FileNotFoundError, ValueError, ProcessLookupError):
+        return None
+
+
+def hotkey():
+    x11 = ctypes.cdll.LoadLibrary('libX11.so.6')
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_ubyte * 32]
+    dpy = x11.XOpenDisplay(None)
+    keyG = x11.XKeysymToKeycode(dpy, 0x67)  # XK_g
+    keymap = (ctypes.c_ubyte * 32)()
+
+    # Key autorepeat runs this script again while G is held; the lock makes
+    # those runs exit so one press toggles only once.
+    lock = open('/tmp/dictate.lock', 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    pid = barPid()
+    if pid is None:
+        subprocess.Popen([sys.executable, __file__, '--bar'], start_new_session=True)
+    else:
+        os.kill(pid, signal.SIGUSR1)
+    t0 = time.time()
+    while time.time() - t0 < MAX_WAIT:
+        x11.XQueryKeymap(dpy, keymap)
+        if not keymap[keyG // 8] >> (keyG % 8) & 1:
+            break
+        time.sleep(0.02)
+
+
+def loadModel():
+    # ctranslate2 needs the cuBLAS/cuDNN libraries installed in the venv.
+    for lib in sorted(glob.glob(f'{sys.prefix}/lib/python3*/site-packages/nvidia/*/lib/*.so*')):
+        try:
+            ctypes.CDLL(lib, mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+    from faster_whisper import WhisperModel
+    return WhisperModel(MODEL, device='cuda', compute_type='float16')
+
+
+def bar():
+    import gi
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('Gdk', '3.0')
+    gi.require_version('Pango', '1.0')
+    from gi.repository import Gdk, GLib, Gtk, Pango
+
+    PID.write_text(str(os.getpid()))
+    model = {}
+    loader = threading.Thread(target=lambda: model.setdefault('m', loadModel()), daemon=True)
+    loader.start()
+
+    rec = subprocess.Popen(['parecord', '--raw', '--latency-msec=50', '--format=s16le', f'--rate={RATE}', '--channels=1'],
+                           stdout=subprocess.PIPE)
+    t0 = time.time()
+    state = {'mode': 'rec', 'target': 0.0, 'level': 0.0}
+    pcm = bytearray()
+    seg = {'start': 0, 'typed': '', 'stop': False, 'enter': False}  # start: first byte not yet typed
+    lock = threading.Lock()
+
+    def onAudio(fd, cond):
+        data = os.read(fd, 3200)
+        if not data:
+            return False
+        a = np.frombuffer(data, np.int16).astype(np.float32) / 32768
+        db = 20 * np.log10(float(np.sqrt(np.mean(a * a))) + 1e-9)
+        state['target'] = min(1.0, max(0.0, (db + 60) / 25))  # -60 dB -> 0, -35 dB -> 1
+
+        with lock:
+            pcm.extend(data)
+        return True
+
+    GLib.io_add_watch(rec.stdout.fileno(), GLib.IO_IN | GLib.IO_HUP, onAudio)
+
+    def transcribe(audio, fast, prompt=True):
+        # A quiet mic falls under the VAD threshold; raise the peak to 0.9.
+        audio = audio * min(MAX_GAIN, 0.9 / max(float(np.abs(audio).max(initial=0)), 1e-6))
+        segments, _ = model['m'].transcribe(audio, language=LANGUAGE, vad_filter=True,
+                                            beam_size=1 if fast else 5,
+                                            initial_prompt=(prompt and seg['typed'][-200:]) or None)
+        keep = []
+        for s in segments:
+            t = s.text.strip()
+            if s.no_speech_prob > NO_SPEECH or t.strip('. ') == '감사합니다' \
+                    or any(h in t for h in HALLUCINATIONS):
+                continue
+            keep.append(t)
+        return ' '.join(keep)
+
+    def worker():
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+        vad = VadOptions(min_silence_duration_ms=150, speech_pad_ms=50)
+        loader.join()
+        shown = 0
+        while True:
+            time.sleep(PREVIEW_SEC)
+            with lock:
+                start, end, stopping = seg['start'], len(pcm), seg['stop']
+                audio = np.frombuffer(bytes(pcm[start:end]), np.int16).astype(np.float32) / 32768
+            if stopping:
+                # Like the Claude app, read the whole recording once more with
+                # full context and fix what was typed phrase by phrase.
+                with lock:
+                    whole = np.frombuffer(bytes(pcm), np.int16).astype(np.float32) / 32768
+                GLib.idle_add(correct, transcribe(whole, fast=False, prompt=False) if len(whole) else '')
+                GLib.idle_add(done)
+                return
+            gain = min(MAX_GAIN, 0.9 / max(float(np.abs(audio).max(initial=0)), 1e-6))
+            speech = get_speech_timestamps(audio * gain, vad) if len(audio) else []
+            if not speech:
+                with lock:  # drop the silence but keep a short lead-in
+                    seg['start'] = max(start, end - 2 * LEAD)
+            elif len(audio) - speech[-1]['end'] >= PAUSE or len(audio) >= MAX_SEG:
+                text = transcribe(audio, fast=False)
+                with lock:
+                    seg['start'] = end
+                if text:
+                    GLib.idle_add(typeText, text)
+                shown = 0
+            elif len(audio) != shown:
+                GLib.idle_add(preview, transcribe(audio, fast=True))
+                shown = len(audio)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    css = Gtk.CssProvider()
+    css.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
+                                             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+    win.set_visual(win.get_screen().get_rgba_visual())
+    win.set_app_paintable(True)
+    win.set_decorated(False)
+    win.set_keep_above(True)
+    win.set_accept_focus(False)
+    win.set_focus_on_map(False)
+    win.set_skip_taskbar_hint(True)
+    win.set_skip_pager_hint(True)
+    win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+
+    box = Gtk.Box(spacing=16)
+    box.get_style_context().add_class('bar')
+    meter = Gtk.DrawingArea()
+    meter.set_size_request(BARS * 7, 52)
+    label = Gtk.Label(label='듣는 중')
+    label.set_xalign(0)
+    label.set_size_request(420, -1)
+    label.set_ellipsize(Pango.EllipsizeMode.START)  # keep the newest words visible
+    clock = Gtk.Label(label='0:00')
+    clock.get_style_context().add_class('time')
+    close = Gtk.Button(label='✕')
+    for w in (meter, label, clock):
+        box.pack_start(w, False, False, 0)
+    box.pack_end(close, False, False, 0)
+    win.add(box)
+
+    def drawMeter(w, cr):
+        h = w.get_allocated_height()
+        t = time.time() - t0
+        mode = state['mode']
+        if mode == 'rec':
+            level, rgb = state['level'], (1.0, 0.36, 0.42)
+        elif mode == 'busy':
+            level, rgb = 0.25 + 0.1 * np.sin(t * 3), (0.63, 0.63, 0.67)
+        else:
+            level, rgb = 0.0, (0.29, 0.87, 0.5)
+        mid = (BARS - 1) / 2
+        cr.set_line_cap(1)  # round caps
+        cr.set_line_width(4)
+        for i in range(BARS):
+            env = np.exp(-((i - mid) / (BARS * 0.28)) ** 2)
+            wobble = 0.55 + 0.45 * np.sin(t * 9 + i * 0.7) * np.sin(t * 4.3 - i * 0.35)
+            bh = 4 + (h - 8) * level * env * wobble
+            cr.set_source_rgba(*rgb, 0.45 + 0.55 * env)
+            x = i * 7 + 3.5
+            cr.move_to(x, (h - bh) / 2)
+            cr.line_to(x, (h + bh) / 2)
+            cr.stroke()
+
+    meter.connect('draw', drawMeter)
+
+    def tick():
+        # Rise fast and fall slowly so the wave follows syllables without flicker.
+        k = 0.5 if state['target'] > state['level'] else 0.12
+        state['level'] += k * (state['target'] - state['level'])
+        if state['mode'] == 'rec':
+            s = int(time.time() - t0)
+            clock.set_text(f'{s // 60}:{s % 60:02d}')
+        meter.queue_draw()
+        return True
+
+    GLib.timeout_add(16, tick)
+
+    def place():
+        disp = Gdk.Display.get_default()
+        _, px, py = disp.get_default_seat().get_pointer().get_position()
+        g = disp.get_monitor_at_point(px, py).get_workarea()
+        w, h = win.get_size()
+        win.move(g.x + (g.width - w) // 2, g.y + g.height - h - 80)
+
+    def finish(after_ms=0):
+        GLib.timeout_add(after_ms, Gtk.main_quit)
+
+    def preview(text):
+        if state['mode'] == 'rec' and text:
+            label.set_text(text)
+        return False
+
+    def paste(text):
+        subprocess.run(['xclip', '-selection', 'clipboard'], input=text.encode(), check=False)
+        subprocess.run(['xdotool', 'key', '--clearmodifiers', 'ctrl+v'], check=False)
+
+    def typeText(text):
+        if seg['typed']:
+            text = ' ' + text
+        seg['typed'] += text
+        paste(text)
+        if state['mode'] == 'rec':
+            label.set_text('듣는 중')
+        return False
+
+    def correct(final):
+        # Erase only the part after the longest common prefix, then type the rest.
+        # ponytail: assumes the cursor still sits at the end of the typed text.
+        typed = seg['typed']
+        if not final or final == typed:
+            return False
+        same = 0
+        while same < min(len(typed), len(final)) and typed[same] == final[same]:
+            same += 1
+        if len(typed) > same:
+            subprocess.run(['xdotool', 'key', '--clearmodifiers', '--delay', '2',
+                            '--repeat', str(len(typed) - same), 'BackSpace'], check=False)
+        if final[same:]:
+            paste(final[same:])
+        seg['typed'] = final
+        return False
+
+    # Grab plain Enter (with or without CapsLock/NumLock) while recording, so
+    # it ends dictation instead of sending a half-typed message.
+    x11 = ctypes.cdll.LoadLibrary('libX11.so.6')
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XGrabKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong,
+                             ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    x11.XUngrabKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong]
+    x11.XPending.argtypes = [ctypes.c_void_p]
+    x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    onXError = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda d, e: 0)
+    x11.XSetErrorHandler(onXError)  # another client's grab must not kill the bar
+    xd = x11.XOpenDisplay(None)
+    root = x11.XDefaultRootWindow(xd)
+    grabs = [(x11.XKeysymToKeycode(xd, k), m) for k in ENTER_KEYSYMS for m in (0, 2, 16, 18)]
+    for kc, m in grabs:
+        x11.XGrabKey(xd, kc, m, root, 1, 1, 1)
+    x11.XSync(xd, 0)
+    event = ctypes.create_string_buffer(192)
+
+    def ungrab():
+        for kc, m in grabs:
+            x11.XUngrabKey(xd, kc, m, root)
+        x11.XSync(xd, 0)
+
+    def pollKeys():
+        while x11.XPending(xd):
+            x11.XNextEvent(xd, event)
+            if int.from_bytes(event.raw[:4], sys.byteorder) == 2:  # KeyPress
+                seg['enter'] = True
+                stop()
+                win.hide()  # the rest finishes out of sight
+        return state['mode'] == 'rec'
+
+    GLib.timeout_add(20, pollKeys)
+
+    def cancel(*_):
+        rec.terminate()
+        finish()
+        return False
+
+    def stop(*_):
+        if state['mode'] != 'rec':
+            return True
+        state['mode'] = 'busy'
+        rec.terminate()
+        clock.hide()
+        close.hide()
+        label.set_text('마무리하는 중…')
+        with wave.open(str(LAST), 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes(bytes(pcm))
+        with lock:
+            seg['stop'] = True
+        return True
+
+    def done():
+        state['mode'] = 'done'
+        ungrab()
+        if seg['enter']:
+            def sendEnter():
+                subprocess.run(['xdotool', 'key', '--clearmodifiers', 'Return'], check=False)
+                Gtk.main_quit()
+            GLib.timeout_add(ENTER_DELAY_MS, sendEnter)
+            return False
+        label.set_text('✓ 입력했습니다' if seg['typed'] else '들린 말이 없습니다')
+        finish(700 if seg['typed'] else 1200)
+        return False
+
+    close.connect('clicked', cancel)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, stop)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, cancel)
+
+    win.show_all()
+    place()
+    try:
+        Gtk.main()
+    finally:
+        rec.terminate()
+        PID.unlink(missing_ok=True)
+
+
+if __name__ == '__main__':
+    bar() if sys.argv[1:] == ['--bar'] else hotkey()
